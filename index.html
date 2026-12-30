@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>HUD lái xe</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;background:#000;color:#fff;font-family:sans-serif;overflow:hidden}
+#app{display:flex;flex-direction:column;height:100%}
+#main{flex:1;display:flex;min-height:0}
+#info{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1vh}
+#map{flex:1;min-height:0}
+#speed{font-size:34vh;font-weight:700;line-height:1;color:#3f8}
+#limit{width:18vh;height:18vh;border:2.2vh solid #e22;border-radius:50%;background:#fff;color:#000;font-size:7vh;font-weight:700;display:flex;align-items:center;justify-content:center}
+#row{display:flex;gap:5vw;align-items:center}
+#compass{font-size:7vh;color:#6cf}
+#msg{font-size:5vh;color:#fc3;min-height:6vh;text-align:center}
+#bar{display:flex;gap:4px;padding:4px}
+button{flex:1;padding:12px 2px;background:#222;color:#fff;border:1px solid #555;border-radius:8px;font-size:14px}
+.over #speed{color:#f33}
+.hud #map{display:none}
+.hud #main{transform:scaleY(-1)}
+#start{position:fixed;inset:0;z-index:2000;background:#000;font-size:28px}
+@media (orientation:portrait){#main{flex-direction:column}#speed{font-size:22vh}}
+</style>
+</head>
+<body>
+<button id="start">Chạm để bắt đầu</button>
+<div id="app">
+  <div id="main">
+    <div id="info">
+      <div id="speed">0</div>
+      <div id="row"><div id="limit">60</div><div id="compass">--</div></div>
+      <div id="msg">Đang chờ GPS…</div>
+    </div>
+    <div id="map"></div>
+  </div>
+  <div id="bar">
+    <button id="down">Giới hạn −10</button>
+    <button id="up">Giới hạn +10</button>
+    <button id="add">Lưu camera</button>
+    <button id="del">Xoá camera gần</button>
+    <button id="hud">HUD gương</button>
+  </div>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+function load(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch (e) { return d; } }
+function save(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+
+let limit = load('limit', 60), cams = load('cams', []);
+let pos = null, heading = null, gpsMoving = false, lastBeep = 0, lastFix = 0, audio, map, me, layer;
+const warned = new Set();
+
+// Bản đồ: nếu không tải được thư viện thì phần còn lại vẫn chạy
+if (window.L) {
+  map = L.map('map', { zoomControl: false }).setView([16, 107], 6);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+    { maxZoom: 19, attribution: '© OpenStreetMap' }).addTo(map);
+  layer = L.layerGroup().addTo(map);
+  me = L.circleMarker([16, 107], { radius: 9, color: '#06f', fillOpacity: 1 });
+}
+
+function drawCams() {
+  if (!layer) return;
+  layer.clearLayers();
+  cams.forEach(c => L.circleMarker([c.lat, c.lon], { radius: 7, color: '#e22' }).addTo(layer));
+}
+
+function dist(a, b) {
+  const r = Math.PI / 180;
+  const x = (b.lon - a.lon) * r * Math.cos((a.lat + b.lat) * r / 2);
+  const y = (b.lat - a.lat) * r;
+  return Math.hypot(x, y) * 6371000;
+}
+const angleDiff = (a, b) => Math.abs((a - b + 540) % 360 - 180);
+
+function say(text) {
+  if (!window.speechSynthesis) return;
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = 'vi-VN';
+  speechSynthesis.speak(u);
+}
+function beep() {
+  if (!audio) return;
+  const o = audio.createOscillator();
+  o.frequency.value = 1000;
+  o.connect(audio.destination);
+  o.start();
+  o.stop(audio.currentTime + 0.25);
+}
+
+function showCompass() {
+  if (heading == null) return;
+  const names = ['B', 'ĐB', 'Đ', 'ĐN', 'N', 'TN', 'T', 'TB'];
+  $('compass').textContent = '▲ ' + names[Math.round(heading / 45) % 8] + ' ' + Math.round(heading) % 360 + '°';
+}
+
+// La bàn cảm biến: chỉ dùng khi xe đứng yên/chạy chậm
+window.addEventListener('deviceorientationabsolute', e => {
+  if (gpsMoving || e.alpha == null) return;
+  const screenAngle = (screen.orientation && screen.orientation.angle) || 0;
+  heading = (360 - e.alpha + screenAngle) % 360;
+  showCompass();
+});
+
+function onPos(p) {
+  const c = p.coords;
+  const now = { lat: c.latitude, lon: c.longitude, t: p.timestamp };
+  let v = c.speed;
+  if (v == null && pos) v = dist(pos, now) / Math.max((now.t - pos.t) / 1000, 1);
+  const kmh = Math.round((v || 0) * 3.6);
+  pos = now;
+  lastFix = Date.now();
+
+  gpsMoving = kmh > 8 && c.heading != null && !isNaN(c.heading);
+  if (gpsMoving) { heading = c.heading; showCompass(); }
+
+  $('speed').textContent = kmh;
+  const over = kmh > limit;
+  document.body.classList.toggle('over', over);
+  if (over && Date.now() - lastBeep > 3000) { beep(); lastBeep = Date.now(); }
+
+  let near = null;
+  cams.forEach((cam, i) => {
+    const d = dist(now, cam);
+    if (d > 700) warned.delete(i);
+    const sameWay = cam.heading == null || heading == null || angleDiff(cam.heading, heading) < 60;
+    const ahead = !gpsMoving || angleDiff(Math.atan2(
+      (cam.lon - now.lon) * Math.cos(now.lat * Math.PI / 180), cam.lat - now.lat) * 180 / Math.PI, heading) < 70;
+    if (d < 500 && sameWay && ahead && (!near || d < near.d)) near = { d, i };
+  });
+  if (near && !warned.has(near.i)) { warned.add(near.i); say('Chú ý, phía trước có camera'); }
+
+  $('msg').textContent = near ? 'CAMERA ' + Math.round(near.d) + ' m'
+    : c.accuracy > 30 ? 'GPS yếu (±' + Math.round(c.accuracy) + ' m)'
+    : over ? 'QUÁ TỐC ĐỘ' : '';
+
+  if (map) {
+    me.setLatLng([now.lat, now.lon]).addTo(map);
+    map.setView([now.lat, now.lon], 16, { animate: false });
+  }
+}
+
+function setLimit(n) {
+  limit = Math.min(120, Math.max(20, n));
+  $('limit').textContent = limit;
+  save('limit', limit);
+}
+$('up').onclick = () => setLimit(limit + 10);
+$('down').onclick = () => setLimit(limit - 10);
+
+$('add').onclick = () => {
+  if (!pos) return;
+  cams.push({ lat: pos.lat, lon: pos.lon, heading: gpsMoving ? heading : null });
+  warned.add(cams.length - 1);
+  save('cams', cams); drawCams(); say('Đã lưu camera');
+};
+$('del').onclick = () => {
+  if (!pos) return;
+  const i = cams.findIndex(c => dist(pos, c) < 200);
+  if (i < 0) return;
+  cams.splice(i, 1); warned.clear();
+  save('cams', cams); drawCams(); say('Đã xoá');
+};
+$('hud').onclick = () => {
+  document.body.classList.toggle('hud');
+  setTimeout(() => map && map.invalidateSize(), 100);
+};
+
+async function keepAwake() {
+  try { await navigator.wakeLock.request('screen'); } catch (e) {}
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && $('start').hidden) keepAwake();
+});
+
+$('start').onclick = () => {
+  $('start').hidden = true;
+  $('start').style.display = 'none';
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (AC) audio = new AC();
+  document.documentElement.requestFullscreen?.().catch(() => {});
+  keepAwake();
+  say('Bắt đầu');
+  if (!navigator.geolocation) { $('msg').textContent = 'Máy không hỗ trợ định vị'; return; }
+  navigator.geolocation.watchPosition(onPos,
+    e => { $('msg').textContent = e.code === 1 ? 'Chưa cấp quyền vị trí' : 'Mất tín hiệu GPS'; },
+    { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 });
+  setInterval(() => {
+    if (lastFix && Date.now() - lastFix > 5000) {
+      $('speed').textContent = '--';
+      $('msg').textContent = 'Mất tín hiệu GPS';
+      document.body.classList.remove('over');
+    }
+    setTimeout(() => map && map.invalidateSize(), 0);
+  }, 2000);
+};
+
+setLimit(limit);
+drawCams();
+</script>
+</body>
+</html>
